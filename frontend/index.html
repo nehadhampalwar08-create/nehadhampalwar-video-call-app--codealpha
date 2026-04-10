@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Video Call + Screen Share</title>
+
+  <style>
+    body {
+      font-family: Arial;
+      background: #111;
+      color: white;
+      text-align: center;
+    }
+
+    #videos {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 10px;
+      padding: 10px;
+    }
+
+    video {
+      width: 100%;
+      border-radius: 10px;
+      background: black;
+    }
+
+    .controls button {
+      padding: 10px;
+      margin: 5px;
+      font-size: 16px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+
+<body>
+
+<h2>Video Call App 🎥</h2>
+
+<input type="text" id="roomId" placeholder="Enter Room ID">
+<button onclick="joinRoom()">Join</button>
+
+<h3 id="status"></h3>
+
+<div class="controls">
+  <button onclick="toggleMute()">🎤 Mute</button>
+  <button onclick="toggleCamera()">📹 Camera</button>
+  <button onclick="shareScreen()">🖥 Share Screen</button>
+</div>
+
+<div id="videos"></div>
+
+<script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+
+<script>
+const socket = io("http://localhost:5000");
+
+let localStream;
+let peers = {};
+let screenStream;
+
+const videoContainer = document.getElementById("videos");
+
+// Camera
+navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+.then(stream => {
+  localStream = stream;
+
+  const video = document.createElement("video");
+  video.srcObject = stream;
+  video.muted = true;
+  video.autoplay = true;
+
+  videoContainer.appendChild(video);
+});
+
+// =======================
+// 🎤 MUTE
+// =======================
+function toggleMute() {
+  localStream.getAudioTracks().forEach(track => {
+    track.enabled = !track.enabled;
+  });
+}
+
+// =======================
+// 📹 CAMERA
+// =======================
+function toggleCamera() {
+  localStream.getVideoTracks().forEach(track => {
+    track.enabled = !track.enabled;
+  });
+}
+
+// =======================
+// 🖥 SCREEN SHARE
+// =======================
+async function shareScreen() {
+  try {
+    screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+
+    const screenTrack = screenStream.getVideoTracks()[0];
+
+    // Replace video track for all peers
+    for (let id in peers) {
+      const sender = peers[id].peer.getSenders().find(s => s.track.kind === "video");
+      if (sender) sender.replaceTrack(screenTrack);
+    }
+
+    // Show screen locally
+    const video = document.createElement("video");
+    video.srcObject = screenStream;
+    video.autoplay = true;
+    videoContainer.appendChild(video);
+
+    // When user stops screen share → switch back to camera
+    screenTrack.onended = () => {
+      const cameraTrack = localStream.getVideoTracks()[0];
+
+      for (let id in peers) {
+        const sender = peers[id].peer.getSenders().find(s => s.track.kind === "video");
+        if (sender) sender.replaceTrack(cameraTrack);
+      }
+    };
+
+  } catch (err) {
+    alert("Screen share failed ❌");
+  }
+}
+
+// STUN
+const config = {
+  iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+};
+
+// Create peer
+function createPeer(userId) {
+  const peer = new RTCPeerConnection(config);
+
+  localStream.getTracks().forEach(track => {
+    peer.addTrack(track, localStream);
+  });
+
+  const video = document.createElement("video");
+  video.autoplay = true;
+
+  peer.ontrack = (e) => {
+    video.srcObject = e.streams[0];
+  };
+
+  peer.onicecandidate = (e) => {
+    if (e.candidate) {
+      socket.emit("ice-candidate", {
+        candidate: e.candidate,
+        to: userId
+      });
+    }
+  };
+
+  videoContainer.appendChild(video);
+  peers[userId] = { peer, video };
+
+  return peer;
+}
+
+// Join room
+function joinRoom() {
+  const roomId = document.getElementById("roomId").value;
+
+  socket.emit("join-room", roomId);
+  document.getElementById("status").innerText = "Joined Room: " + roomId;
+}
+
+// Video signaling
+socket.on("user-connected", async (userId) => {
+  const peer = createPeer(userId);
+
+  const offer = await peer.createOffer();
+  await peer.setLocalDescription(offer);
+
+  socket.emit("offer", { offer, to: userId });
+});
+
+socket.on("offer", async ({ offer, from }) => {
+  const peer = createPeer(from);
+
+  await peer.setRemoteDescription(new RTCSessionDescription(offer));
+
+  const answer = await peer.createAnswer();
+  await peer.setLocalDescription(answer);
+
+  socket.emit("answer", { answer, to: from });
+});
+
+socket.on("answer", async ({ answer, from }) => {
+  await peers[from].peer.setRemoteDescription(new RTCSessionDescription(answer));
+});
+
+socket.on("ice-candidate", async ({ candidate, from }) => {
+  await peers[from].peer.addIceCandidate(new RTCIceCandidate(candidate));
+});
+
+socket.on("user-disconnected", (userId) => {
+  if (peers[userId]) {
+    peers[userId].peer.close();
+    peers[userId].video.remove();
+    delete peers[userId];
+  }
+});
+</script>
+
+</body>
+</html>
